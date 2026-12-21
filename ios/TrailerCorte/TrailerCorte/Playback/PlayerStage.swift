@@ -21,14 +21,7 @@ struct PlayerStage: View {
             .padding(.bottom, geo.size.height * WatermarkSpec.marginBottom)
             .allowsHitTesting(false)
         }
-        Text(Timecode.format(model.player.time))
-          .font(.system(.caption, design: .monospaced))
-          .padding(.horizontal, 8)
-          .padding(.vertical, 4)
-          .background(Theme.canvas.opacity(0.72))
-          .foregroundStyle(Theme.ink)
-          .padding(8)
-          .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+        TimecodeBadge()
       }
     }
     .aspectRatio(16 / 9, contentMode: .fit)
@@ -37,6 +30,21 @@ struct PlayerStage: View {
       RoundedRectangle(cornerRadius: 18, style: .continuous)
         .stroke(Theme.line, lineWidth: 1)
     )
+  }
+}
+
+private struct TimecodeBadge: View {
+  @Environment(AppModel.self) private var model
+
+  var body: some View {
+    Text(Timecode.format(model.player.time))
+      .font(.system(.caption, design: .monospaced))
+      .padding(.horizontal, 8)
+      .padding(.vertical, 4)
+      .background(Theme.canvas.opacity(0.72))
+      .foregroundStyle(Theme.ink)
+      .padding(8)
+      .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
   }
 }
 

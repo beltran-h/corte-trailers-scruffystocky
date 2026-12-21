@@ -23,6 +23,7 @@ targets:
         INFOPLIST_KEY_UILaunchScreen_Generation: YES
         INFOPLIST_KEY_UISupportedInterfaceOrientations: UIInterfaceOrientationPortrait
         INFOPLIST_KEY_CFBundleDisplayName: Corte
+        INFOPLIST_KEY_NSPhotoLibraryAddUsageDescription: "Para guardar los trailers exportados en tu fototeca."
         SWIFT_VERSION: "5.0"
         CODE_SIGN_STYLE: Automatic
     scheme:
