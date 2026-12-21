@@ -138,7 +138,7 @@ struct Inventory: Equatable, Sendable {
   var bySlot: [Int: Int]
 }
 
-nonisolated enum CorteError: Error, Equatable, LocalizedError {
+enum CorteError: Error, Equatable, LocalizedError, Sendable {
   case setup([SetupIssue])
   case noType01
   case noHook
