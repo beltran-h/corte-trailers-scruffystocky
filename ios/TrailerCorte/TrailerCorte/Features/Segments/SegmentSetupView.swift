@@ -25,7 +25,8 @@ struct SegmentSetupView: View {
           lower: $model.seg1.start,
           upper: $model.seg1.end,
           minimumSpan: model.clipDuration,
-          onScrub: { model.player.seek(to: $0) }
+          onScrub: { model.player.seek(to: $0, exact: false) },
+          onScrubEnd: { model.player.seek(to: $0, exact: true) }
         )
       }
 
@@ -40,7 +41,8 @@ struct SegmentSetupView: View {
           lower: $model.seg2.start,
           upper: $model.seg2.end,
           minimumSpan: 6 * model.clipDuration,
-          onScrub: { model.player.seek(to: $0) }
+          onScrub: { model.player.seek(to: $0, exact: false) },
+          onScrubEnd: { model.player.seek(to: $0, exact: true) }
         )
       }
 

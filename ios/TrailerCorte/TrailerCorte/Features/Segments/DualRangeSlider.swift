@@ -6,6 +6,7 @@ struct DualRangeSlider: View {
   @Binding var upper: Double
   var minimumSpan: Double
   var onScrub: (Double) -> Void
+  var onScrubEnd: ((Double) -> Void)? = nil
 
   @State private var width: CGFloat = 1
   @State private var lowerOrigin: Double?
@@ -74,8 +75,10 @@ struct DualRangeSlider: View {
         }
       }
       .onEnded { _ in
+        let finalValue = isLower ? lower : upper
         lowerOrigin = nil
         upperOrigin = nil
+        onScrubEnd?(finalValue)
       }
   }
 }
