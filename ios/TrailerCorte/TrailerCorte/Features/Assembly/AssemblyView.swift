@@ -68,7 +68,12 @@ struct AssemblyView: View {
           title: model.exporting ? model.exportStatus : "Renderizar con marca",
           enabled: !model.exporting
         ) {
-          Task { await model.exportAll() }
+          model.startExport()
+        }
+        if model.exporting {
+          GhostButton(title: "Cancelar exportación") {
+            model.cancelExport()
+          }
         }
         Text("Una pasada por trailer: corte, unión y PNG juntos. H.264, AAC 192 kbps, faststart. HDR pasa a SDR bt.709.")
           .font(.footnote)

@@ -1,4 +1,5 @@
 import AVFoundation
+import ImageIO
 import Observation
 import UIKit
 
@@ -8,6 +9,8 @@ final class AppModel {
   enum Step: String {
     case source, zones, swipe, assembly, export
   }
+
+  private static let maxWatermarkDimension: CGFloat = 2048
 
   var step: Step = .source
   var sessionID = UUID().uuidString
@@ -26,6 +29,7 @@ final class AppModel {
   var watermark: UIImage?
   var watermarkName: String?
   var banner: String?
+  var importingVideo = false
   var exporting = false
   var exportStatus = ""
   var exportURLs: [URL] = []
@@ -33,6 +37,8 @@ final class AppModel {
 
   private var scoped = false
   private var pendingRestore: SessionDocument?
+  private var exportTask: Task<Void, Never>?
+  private let ioQueue = DispatchQueue(label: "app.corte.persistence", qos: .utility)
 
   var currentClip: ClipCandidate? {
     candidates.indices.contains(cursor) ? candidates[cursor] : nil
@@ -71,9 +77,20 @@ final class AppModel {
   }
 
   func importVideo(url: URL, name: String, scoped: Bool) async {
+    let accessGranted = scoped ? url.startAccessingSecurityScopedResource() : false
+    let cleanupUnused: () -> Void = {
+      if scoped && accessGranted {
+        url.stopAccessingSecurityScopedResource()
+      } else if !scoped {
+        self.ioQueue.async {
+          SessionStore.removeIfTemporary(url)
+        }
+      }
+    }
+
     if let pending = pendingRestore, pending.videoName == name {
-      releaseVideoAccess()
-      self.scoped = scoped
+      releaseVideoAccess(keeping: url)
+      self.scoped = scoped && accessGranted
       videoURL = url
       player.load(url: url)
       pendingRestore = nil
@@ -86,9 +103,13 @@ final class AppModel {
       let asset = AVURLAsset(url: url, options: [AVURLAssetPreferPreciseDurationAndTimingKey: true])
       let seconds = try await asset.load(.duration).seconds
       guard seconds.isFinite, seconds > 1 else { throw CorteError.unreadableVideo }
-      releaseVideoAccess()
-      sessionID = UUID().uuidString
-      self.scoped = scoped
+      releaseVideoAccess(keeping: url)
+      let newID = UUID().uuidString
+      sessionID = newID
+      ioQueue.async {
+        SessionStore.pruneOtherSessions(keeping: newID)
+      }
+      self.scoped = scoped && accessGranted
       videoURL = url
       videoName = name
       duration = seconds
@@ -110,27 +131,68 @@ final class AppModel {
       player.seek(to: seg1.start)
       persist()
     } catch {
+      cleanupUnused()
       banner = error.localizedDescription
     }
   }
 
-  func importWatermark(url: URL) {
-    let accessing = url.startAccessingSecurityScopedResource()
-    defer { if accessing { url.stopAccessingSecurityScopedResource() } }
-    guard let image = UIImage(contentsOfFile: url.path) else {
-      banner = "El PNG no se pudo leer."
-      return
-    }
-    watermark = image
-    watermarkName = "watermark.png"
-    do {
-      let folder = try SessionStore.sessionFolder(sessionID)
-      if let data = image.pngData() {
-        try data.write(to: folder.appendingPathComponent("watermark.png"), options: .atomic)
+  func importWatermark(url: URL) async {
+    let targetSessionID = sessionID
+    let maxDimension = Self.maxWatermarkDimension
+    let result: Result<UIImage, Error> = await Task.detached(priority: .userInitiated) {
+      let accessing = url.startAccessingSecurityScopedResource()
+      defer { if accessing { url.stopAccessingSecurityScopedResource() } }
+
+      let sourceOptions: [CFString: Any] = [kCGImageSourceShouldCache: false]
+      guard let source = CGImageSourceCreateWithURL(url as CFURL, sourceOptions as CFDictionary) else {
+        return .failure(CorteError.export("El PNG no se pudo leer."))
       }
+
+      var maxSide: CGFloat = 0
+      if let props = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any],
+         let w = (props[kCGImagePropertyPixelWidth] as? NSNumber)?.doubleValue,
+         let h = (props[kCGImagePropertyPixelHeight] as? NSNumber)?.doubleValue {
+        maxSide = CGFloat(max(w, h))
+      }
+
+      let cgImage: CGImage?
+      if maxSide > maxDimension {
+        let thumbOptions: [CFString: Any] = [
+          kCGImageSourceCreateThumbnailFromImageAlways: true,
+          kCGImageSourceCreateThumbnailWithTransform: true,
+          kCGImageSourceShouldCacheImmediately: true,
+          kCGImageSourceThumbnailMaxPixelSize: Int(maxDimension),
+        ]
+        cgImage = CGImageSourceCreateThumbnailAtIndex(source, 0, thumbOptions as CFDictionary)
+      } else {
+        cgImage = CGImageSourceCreateImageAtIndex(source, 0, [
+          kCGImageSourceShouldCacheImmediately: true,
+        ] as CFDictionary)
+      }
+
+      guard let decoded = cgImage else {
+        return .failure(CorteError.export("El PNG no se pudo leer."))
+      }
+      let image = UIImage(cgImage: decoded)
+      do {
+        let folder = try SessionStore.sessionFolder(targetSessionID)
+        if let data = image.pngData() {
+          try data.write(to: folder.appendingPathComponent("watermark.png"), options: .atomic)
+        }
+        return .success(image)
+      } catch {
+        return .failure(error)
+      }
+    }.value
+
+    guard sessionID == targetSessionID else { return }
+    switch result {
+    case .success(let image):
+      watermark = image
+      watermarkName = "watermark.png"
       persist()
       banner = "Marca guardada. Se aplica sola en la pasada final."
-    } catch {
+    case .failure(let error):
       banner = error.localizedDescription
     }
   }
@@ -213,12 +275,15 @@ final class AppModel {
   }
 
   func resetProject() {
+    cancelExport()
     let oldID = sessionID
     player.stop()
-    releaseVideoAccess()
+    releaseVideoAccess(keeping: nil)
     videoURL = nil
-    try? SessionStore.deleteSession(oldID)
-    try? SessionStore.clearLatest()
+    ioQueue.async {
+      try? SessionStore.deleteSession(oldID)
+      try? SessionStore.clearLatest()
+    }
     sessionID = UUID().uuidString
     videoName = ""
     duration = 0
@@ -272,31 +337,102 @@ final class AppModel {
     )
   }
 
+  func startExport() {
+    guard !exporting else { return }
+    exportTask = Task { await self.exportAll() }
+  }
+
+  func cancelExport() {
+    exportTask?.cancel()
+    exportTask = nil
+  }
+
   func exportAll() async {
     guard let videoURL, let plans else { return }
+    player.pause()
     exporting = true
     exportStatus = "Preparando"
-    defer { exporting = false }
+    UIApplication.shared.isIdleTimerDisabled = true
+
+    final class BackgroundTaskBox: @unchecked Sendable {
+      var id: UIBackgroundTaskIdentifier = .invalid
+    }
+    let bgBox = BackgroundTaskBox()
+    bgBox.id = UIApplication.shared.beginBackgroundTask(withName: "TrailerExport") {
+      Task { @MainActor in
+        self.cancelExport()
+        if bgBox.id != .invalid {
+          UIApplication.shared.endBackgroundTask(bgBox.id)
+          bgBox.id = .invalid
+        }
+      }
+    }
+
+    defer {
+      exporting = false
+      exportTask = nil
+      UIApplication.shared.isIdleTimerDisabled = false
+      if bgBox.id != .invalid {
+        UIApplication.shared.endBackgroundTask(bgBox.id)
+        bgBox.id = .invalid
+      }
+    }
+
+    var urls: [URL] = []
     do {
       let folder = try SessionStore.exportFolder(sessionID)
+      let prepared = try await TrailerExporter.prepare(master: videoURL)
+      try TrailerExporter.checkDiskSpace(directory: folder, plans: plans.trailers, height: prepared.height)
+
       let report = folder.appendingPathComponent("composicion.txt")
       try CompositionReport.render(plans, meta: reportMeta()).write(to: report, atomically: true, encoding: .utf8)
-      var urls: [URL] = []
+
       for plan in plans.trailers {
+        try Task.checkCancellation()
+        switch ProcessInfo.processInfo.thermalState {
+        case .critical:
+          throw CorteError.export("El iPhone levantó mucha temperatura. Esperá unos minutos antes de seguir exportando.")
+        case .serious:
+          exportStatus = "Enfriando antes del trailer \(plan.index)..."
+          try await Task.sleep(for: .seconds(3))
+        default:
+          break
+        }
+        #if targetEnvironment(simulator)
         exportStatus = "Exportando \(plan.index) de \(plans.trailers.count). En el simulador tarda."
+        #else
+        exportStatus = "Exportando \(plan.index) de \(plans.trailers.count)"
+        #endif
         let url = try await TrailerExporter.exportTrailer(
-          master: videoURL,
+          prepared: prepared,
           plan: plan,
           watermark: watermark,
           directory: folder
         )
         urls.append(url)
       }
+      try Task.checkCancellation()
       exportURLs = urls + [report]
       exportStatus = "Listo"
       step = .export
       persist()
+    } catch is CancellationError {
+      let toRemove = urls
+      ioQueue.async {
+        for url in toRemove {
+          try? FileManager.default.removeItem(at: url)
+        }
+      }
+      exportStatus = ""
+      banner = "Exportación cancelada."
     } catch {
+      let toRemove = urls
+      ioQueue.async {
+        for url in toRemove {
+          try? FileManager.default.removeItem(at: url)
+        }
+      }
+      exportStatus = ""
       banner = error.localizedDescription
     }
   }
@@ -311,9 +447,15 @@ final class AppModel {
     SetupInput(setCount: setCount, clipDuration: clipDuration, seg1: seg1, seg2: seg2, duration: duration)
   }
 
-  private func releaseVideoAccess() {
-    if scoped, let videoURL {
-      videoURL.stopAccessingSecurityScopedResource()
+  private func releaseVideoAccess(keeping nextURL: URL?) {
+    if let oldURL = videoURL, oldURL != nextURL {
+      if scoped {
+        oldURL.stopAccessingSecurityScopedResource()
+      } else {
+        ioQueue.async {
+          SessionStore.removeIfTemporary(oldURL)
+        }
+      }
     }
     scoped = false
   }
@@ -355,6 +497,8 @@ final class AppModel {
       step: step.rawValue,
       watermarkFile: watermark == nil ? nil : "watermark.png"
     )
-    try? SessionStore.save(document)
+    ioQueue.async {
+      try? SessionStore.save(document)
+    }
   }
 }

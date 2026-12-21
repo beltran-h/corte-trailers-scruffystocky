@@ -58,6 +58,8 @@ struct RootView: View {
           .frame(minHeight: 44)
           .background(Theme.accent)
           .clipShape(Capsule())
+          .disabled(model.exporting)
+          .opacity(model.exporting ? 0.45 : 1)
       }
     }
     .padding(.horizontal, 20)

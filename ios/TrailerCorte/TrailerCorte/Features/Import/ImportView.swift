@@ -23,7 +23,8 @@ struct MovieFile: Transferable {
 }
 
 /// El `.fileImporter` de SwiftUI no presenta nada si está dentro de un `ScrollView`.
-/// Este puente abre el selector de UIKit desde la ventana real y deja rastro en la consola.
+/// Este puente abre el selector de UIKit desde la ventana real y usa `asCopy: false`
+/// para no duplicar videos pesados ni bloquear el hilo principal.
 @MainActor
 final class FilePickBridge: NSObject, UIDocumentPickerDelegate {
   static let shared = FilePickBridge()
@@ -48,12 +49,14 @@ final class FilePickBridge: NSObject, UIDocumentPickerDelegate {
 
   func present(types: [UTType], onPick: @escaping (URL) -> Void) {
     self.onPick = onPick
-    let picker = UIDocumentPickerViewController(forOpeningContentTypes: types, asCopy: true)
+    let picker = UIDocumentPickerViewController(forOpeningContentTypes: types, asCopy: false)
     picker.allowsMultipleSelection = false
     picker.delegate = self
     self.picker = picker
     guard let top = Self.topController() else {
       print("[Corte] no hay ventana para abrir Archivos")
+      self.picker = nil
+      self.onPick = nil
       return
     }
     print("[Corte] abriendo Archivos")
@@ -63,14 +66,14 @@ final class FilePickBridge: NSObject, UIDocumentPickerDelegate {
   nonisolated func documentPicker(_ controller: UIDocumentPickerViewController, didPickDocumentsAt urls: [URL]) {
     Task { @MainActor in
       self.picker = nil
+      let handler = self.onPick
+      self.onPick = nil
       guard let url = urls.first else {
         print("[Corte] Archivos no devolvió ninguna URL")
         return
       }
-      let copy = Self.copyToTemp(url)
-      print("[Corte] elegido \(copy.lastPathComponent)")
-      self.onPick?(copy)
-      self.onPick = nil
+      print("[Corte] elegido \(url.lastPathComponent)")
+      handler?(url)
     }
   }
 
@@ -88,23 +91,6 @@ final class FilePickBridge: NSObject, UIDocumentPickerDelegate {
     guard var top = window?.rootViewController else { return nil }
     while let presented = top.presentedViewController { top = presented }
     return top
-  }
-
-  private static func copyToTemp(_ url: URL) -> URL {
-    let accessing = url.startAccessingSecurityScopedResource()
-    defer { if accessing { url.stopAccessingSecurityScopedResource() } }
-    let ext = url.pathExtension.isEmpty ? "bin" : url.pathExtension
-    let dest = FileManager.default.temporaryDirectory.appendingPathComponent("\(UUID().uuidString).\(ext)")
-    do {
-      if FileManager.default.fileExists(atPath: dest.path) {
-        try FileManager.default.removeItem(at: dest)
-      }
-      try FileManager.default.copyItem(at: url, to: dest)
-      return dest
-    } catch {
-      print("[Corte] no se pudo copiar el archivo: \(error.localizedDescription)")
-      return url
-    }
   }
 }
 
@@ -132,21 +118,31 @@ struct ImportView: View {
       }
 
       PhotosPicker(selection: $pickerItem, matching: .videos) {
-        Text("Elegir de Fotos")
+        Text(model.importingVideo ? "Cargando video..." : "Elegir de Fotos")
           .font(.headline)
           .frame(maxWidth: .infinity)
           .frame(minHeight: 52)
-          .background(Theme.accent)
-          .foregroundStyle(Theme.accentInk)
+          .background(model.importingVideo ? Theme.raised : Theme.accent)
+          .foregroundStyle(model.importingVideo ? Theme.muted : Theme.accentInk)
           .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
       }
       .buttonStyle(.plain)
+      .disabled(model.importingVideo)
       .onChange(of: pickerItem) { _, item in
         guard let item else { return }
+        model.importingVideo = true
         Task {
+          defer {
+            model.importingVideo = false
+            pickerItem = nil
+          }
           if let movie = try? await item.loadTransferable(type: MovieFile.self) {
             print("[Corte] video de Fotos copiado")
-            await model.importVideo(url: movie.url, name: "Fotos.mov", scoped: false)
+            let ext = movie.url.pathExtension.isEmpty ? "mov" : movie.url.pathExtension
+            let name = item.itemIdentifier.map {
+              "Fotos-\($0.replacingOccurrences(of: "/", with: "-")).\(ext)"
+            } ?? "Fotos-\(movie.url.lastPathComponent)"
+            await model.importVideo(url: movie.url, name: name, scoped: false)
             askForMarkIfNeeded()
           } else {
             print("[Corte] Fotos no entregó el video")
@@ -159,11 +155,12 @@ struct ImportView: View {
         print("[Corte] tap Elegir de Archivos")
         FilePickBridge.shared.present(types: [.movie, .video, .mpeg4Movie, .quickTimeMovie]) { url in
           Task {
-            await model.importVideo(url: url, name: url.lastPathComponent, scoped: false)
+            await model.importVideo(url: url, name: url.lastPathComponent, scoped: true)
             askForMarkIfNeeded()
           }
         }
       }
+      .disabled(model.importingVideo)
 
       Stepper(value: $model.setCount, in: CorteLimits.minSets...CorteLimits.maxSets) {
         Text("Sets candidatos: \(model.setCount)")
@@ -201,7 +198,9 @@ struct ImportView: View {
   private func pickWatermark() {
     print("[Corte] tap marca de agua")
     FilePickBridge.shared.present(types: [.png, .image]) { url in
-      model.importWatermark(url: url)
+      Task {
+        await model.importWatermark(url: url)
+      }
     }
   }
 
