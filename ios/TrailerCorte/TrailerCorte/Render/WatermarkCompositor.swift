@@ -1,5 +1,7 @@
 import AVFoundation
+import CoreImage
 import CoreMedia
+import Metal
 import UIKit
 
 enum WatermarkCompositor {
@@ -32,43 +34,113 @@ enum WatermarkCompositor {
   }
 }
 
-nonisolated enum WatermarkStamp {
-  private static let lock = NSLock()
-  private static var frames = 0
+/// Renderizador reutilizable por trailer.
+/// - En iPhone físico usa GPU (Metal + `CIContext`) con `cacheIntermediates: false`
+///   y lee NV12 directo sin copiar buffers en CPU.
+/// - En Simulator (o si Metal no está disponible) cae a un fallback optimizado de
+///   Core Graphics usando el PNG ya escalado y con opacidad horneada una sola vez.
+final class WatermarkRenderer: @unchecked Sendable {
+  let useGPU: Bool
 
-  /// Misma colocación que ffmpeg: ancho 50 %, opacidad 0.55,
-  /// 5 % desde la izquierda y 5 % desde abajo.
-  /// Se dibuja con Core Graphics. Core Image en el simulador se queda
-  /// esperando una superficie y la pantalla no pasa de "Trailer 1".
-  static func apply(_ sample: CMSampleBuffer, image: UIImage) -> CMSampleBuffer {
-    guard let source = CMSampleBufferGetImageBuffer(sample),
-          let cgImage = image.cgImage else { return sample }
-    let width = CVPixelBufferGetWidth(source)
-    let height = CVPixelBufferGetHeight(source)
-    guard width > 1, height > 1, CVPixelBufferGetPlaneCount(source) == 0 else { return sample }
+  private let ciContext: CIContext?
+  private let colorSpace: CGColorSpace
+  private let bakedCGImage: CGImage
+  private let watermarkCI: CIImage
+  private let bounds: CGRect
+  private let logoRect: CGRect
 
-    var dest: CVPixelBuffer?
-    let created = CVPixelBufferCreate(
-      kCFAllocatorDefault,
-      width,
-      height,
-      kCVPixelFormatType_32BGRA,
-      [
-        kCVPixelBufferCGImageCompatibilityKey as String: true,
-        kCVPixelBufferCGBitmapContextCompatibilityKey as String: true,
-      ] as CFDictionary,
-      &dest
-    )
-    guard created == kCVReturnSuccess, let dest else { return sample }
-
-    CVPixelBufferLockBaseAddress(source, .readOnly)
-    CVPixelBufferLockBaseAddress(dest, [])
-    defer {
-      CVPixelBufferUnlockBaseAddress(source, .readOnly)
-      CVPixelBufferUnlockBaseAddress(dest, [])
+  init?(watermark: UIImage, renderSize: CGSize) {
+    let width = Int(renderSize.width)
+    let height = Int(renderSize.height)
+    guard width > 1, height > 1,
+          watermark.size.width > 0, watermark.size.height > 0 else {
+      return nil
     }
+
+    let logoWidth = max(1, (renderSize.width * WatermarkSpec.widthFraction).rounded())
+    let logoHeight = max(1, (logoWidth * watermark.size.height / watermark.size.width).rounded())
+
+    let format = UIGraphicsImageRendererFormat()
+    format.scale = 1
+    format.opaque = false
+    let imageRenderer = UIGraphicsImageRenderer(
+      size: CGSize(width: logoWidth, height: logoHeight),
+      format: format
+    )
+    let rendered = imageRenderer.image { _ in
+      watermark.draw(
+        in: CGRect(x: 0, y: 0, width: logoWidth, height: logoHeight),
+        blendMode: .normal,
+        alpha: WatermarkSpec.opacity
+      )
+    }
+    guard let bakedCGImage = rendered.cgImage else { return nil }
+
+    let originX = renderSize.width * WatermarkSpec.marginLeft
+    let originY = renderSize.height * WatermarkSpec.marginBottom
+    let colorSpace = CGColorSpace(name: CGColorSpace.itur_709) ?? CGColorSpaceCreateDeviceRGB()
+
+    self.bakedCGImage = bakedCGImage
+    self.colorSpace = colorSpace
+    self.bounds = CGRect(origin: .zero, size: renderSize)
+    self.logoRect = CGRect(x: originX, y: originY, width: logoWidth, height: logoHeight)
+    self.watermarkCI = CIImage(cgImage: bakedCGImage)
+      .transformed(by: CGAffineTransform(translationX: originX, y: originY))
+
+    #if targetEnvironment(simulator)
+    self.ciContext = nil
+    self.useGPU = false
+    #else
+    if let device = MTLCreateSystemDefaultDevice() {
+      self.ciContext = CIContext(mtlDevice: device, options: [
+        .workingColorSpace: colorSpace,
+        .outputColorSpace: colorSpace,
+        .cacheIntermediates: false,
+      ])
+      self.useGPU = true
+    } else {
+      self.ciContext = nil
+      self.useGPU = false
+    }
+    #endif
+  }
+
+  /// Compone `source` + marca de agua dentro de `dest` (buffer reciclado del pool).
+  func render(source: CVPixelBuffer, into dest: CVPixelBuffer) -> Bool {
+    if let ciContext {
+      let base = CIImage(cvPixelBuffer: source)
+      let composited = watermarkCI.composited(over: base).cropped(to: bounds)
+      ciContext.render(composited, to: dest, bounds: bounds, colorSpace: colorSpace)
+      return true
+    }
+
+    // Fallback CPU (Simulator o ausencia de Metal): ambos buffers son BGRA no planares.
+    guard CVPixelBufferGetPlaneCount(source) == 0,
+          CVPixelBufferGetPlaneCount(dest) == 0 else {
+      return false
+    }
+    let width = CVPixelBufferGetWidth(dest)
+    let height = CVPixelBufferGetHeight(dest)
+    guard width > 1, height > 1,
+          CVPixelBufferGetWidth(source) == width,
+          CVPixelBufferGetHeight(source) == height else {
+      return false
+    }
+
+    guard CVPixelBufferLockBaseAddress(source, .readOnly) == kCVReturnSuccess else {
+      return false
+    }
+    defer { CVPixelBufferUnlockBaseAddress(source, .readOnly) }
+
+    guard CVPixelBufferLockBaseAddress(dest, []) == kCVReturnSuccess else {
+      return false
+    }
+    defer { CVPixelBufferUnlockBaseAddress(dest, []) }
+
     guard let srcBase = CVPixelBufferGetBaseAddress(source),
-          let dstBase = CVPixelBufferGetBaseAddress(dest) else { return sample }
+          let dstBase = CVPixelBufferGetBaseAddress(dest) else {
+      return false
+    }
     let srcStride = CVPixelBufferGetBytesPerRow(source)
     let dstStride = CVPixelBufferGetBytesPerRow(dest)
     let rowBytes = min(srcStride, dstStride)
@@ -80,7 +152,6 @@ nonisolated enum WatermarkStamp {
       )
     }
 
-    let colorSpace = CGColorSpaceCreateDeviceRGB()
     let bitmapInfo = CGBitmapInfo.byteOrder32Little.rawValue | CGImageAlphaInfo.premultipliedFirst.rawValue
     guard let ctx = CGContext(
       data: dstBase,
@@ -90,52 +161,10 @@ nonisolated enum WatermarkStamp {
       bytesPerRow: dstStride,
       space: colorSpace,
       bitmapInfo: bitmapInfo
-    ) else { return sample }
-
-    let logoWidth = CGFloat(width) * WatermarkSpec.widthFraction
-    let logoHeight = logoWidth * CGFloat(cgImage.height) / CGFloat(max(cgImage.width, 1))
-    let originX = CGFloat(width) * WatermarkSpec.marginLeft
-    let originY = CGFloat(height) - logoHeight - CGFloat(height) * WatermarkSpec.marginBottom
-    ctx.saveGState()
-    ctx.translateBy(x: 0, y: CGFloat(height))
-    ctx.scaleBy(x: 1, y: -1)
-    UIGraphicsPushContext(ctx)
-    image.draw(in: CGRect(x: originX, y: originY, width: logoWidth, height: logoHeight), blendMode: .normal, alpha: WatermarkSpec.opacity)
-    UIGraphicsPopContext()
-    ctx.restoreGState()
-
-    lock.lock()
-    frames += 1
-    let count = frames
-    lock.unlock()
-    if count == 1 || count % 30 == 0 {
-      print("[Corte] marca en cuadro \(count)")
+    ) else {
+      return false
     }
-
-    var format: CMVideoFormatDescription?
-    guard CMVideoFormatDescriptionCreateForImageBuffer(
-      allocator: kCFAllocatorDefault,
-      imageBuffer: dest,
-      formatDescriptionOut: &format
-    ) == noErr, let format else { return sample }
-
-    var timing = CMSampleTimingInfo(
-      duration: CMSampleBufferGetDuration(sample),
-      presentationTimeStamp: CMSampleBufferGetPresentationTimeStamp(sample),
-      decodeTimeStamp: CMSampleBufferGetDecodeTimeStamp(sample)
-    )
-    var output: CMSampleBuffer?
-    let status = CMSampleBufferCreateForImageBuffer(
-      allocator: kCFAllocatorDefault,
-      imageBuffer: dest,
-      dataReady: true,
-      makeDataReadyCallback: nil,
-      refcon: nil,
-      formatDescription: format,
-      sampleTiming: &timing,
-      sampleBufferOut: &output
-    )
-    guard status == noErr, let output else { return sample }
-    return output
+    ctx.draw(bakedCGImage, in: logoRect)
+    return true
   }
 }
