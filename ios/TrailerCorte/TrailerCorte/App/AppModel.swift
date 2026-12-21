@@ -39,6 +39,7 @@ final class AppModel {
   }
 
   var sirveCount: Int { candidates.filter { $0.keep == true }.count }
+  var starCount: Int { candidates.filter { $0.star }.count }
   var noCount: Int { candidates.filter { $0.keep == false }.count }
   var letterCount: Int { Set(candidates.map(\.letter)).count }
 
@@ -172,9 +173,10 @@ final class AppModel {
     }
   }
 
-  func decide(_ keep: Bool) {
+  func decide(keep: Bool, star: Bool = false) {
     guard candidates.indices.contains(cursor) else { return }
-    candidates[cursor].keep = keep
+    candidates[cursor].keep = keep || star
+    candidates[cursor].star = star
     cursor += 1
     persist()
     if cursor >= candidates.count {
@@ -190,6 +192,7 @@ final class AppModel {
     guard cursor > 0 else { return }
     cursor -= 1
     candidates[cursor].keep = nil
+    candidates[cursor].star = false
     step = .swipe
     persist()
     playCurrent()
@@ -209,6 +212,35 @@ final class AppModel {
     persist()
   }
 
+  func resetProject() {
+    let oldID = sessionID
+    player.stop()
+    releaseVideoAccess()
+    videoURL = nil
+    try? SessionStore.deleteSession(oldID)
+    try? SessionStore.clearLatest()
+    sessionID = UUID().uuidString
+    videoName = ""
+    duration = 0
+    setCount = CorteLimits.defaultSets
+    clipDuration = CorteLimits.defaultClipDuration
+    seg1 = TimeRange(start: 0, end: 0)
+    seg2 = TimeRange(start: 0, end: 0)
+    seed = 1
+    candidates = []
+    cursor = 0
+    finalCount = 8
+    plans = nil
+    watermark = nil
+    watermarkName = nil
+    banner = "Proyecto cerrado. Cargá otro video."
+    exporting = false
+    exportStatus = ""
+    exportURLs = []
+    pendingRestore = nil
+    step = .source
+  }
+
   func build() {
     guard letterCount > 0 else { return }
     finalCount = min(max(1, finalCount), letterCount)
@@ -222,6 +254,24 @@ final class AppModel {
     }
   }
 
+  func writeManifest() throws -> URL {
+    guard let plans else { throw CorteError.export("Todavía no hay trailers armados.") }
+    let folder = try SessionStore.exportFolder(sessionID)
+    let report = folder.appendingPathComponent("composicion.txt")
+    try CompositionReport.render(plans, meta: reportMeta()).write(to: report, atomically: true, encoding: .utf8)
+    return report
+  }
+
+  private func reportMeta() -> ReportMeta {
+    ReportMeta(
+      videoName: videoName,
+      setCount: letterCount,
+      clipDuration: clipDuration,
+      seg1: seg1,
+      seg2: seg2
+    )
+  }
+
   func exportAll() async {
     guard let videoURL, let plans else { return }
     exporting = true
@@ -229,18 +279,11 @@ final class AppModel {
     defer { exporting = false }
     do {
       let folder = try SessionStore.exportFolder(sessionID)
-      let meta = ReportMeta(
-        videoName: videoName,
-        setCount: letterCount,
-        clipDuration: clipDuration,
-        seg1: seg1,
-        seg2: seg2
-      )
       let report = folder.appendingPathComponent("composicion.txt")
-      try CompositionReport.render(plans, meta: meta).write(to: report, atomically: true, encoding: .utf8)
+      try CompositionReport.render(plans, meta: reportMeta()).write(to: report, atomically: true, encoding: .utf8)
       var urls: [URL] = []
       for plan in plans.trailers {
-        exportStatus = "Trailer \(plan.index) de \(plans.trailers.count)"
+        exportStatus = "Exportando \(plan.index) de \(plans.trailers.count). En el simulador tarda."
         let url = try await TrailerExporter.exportTrailer(
           master: videoURL,
           plan: plan,

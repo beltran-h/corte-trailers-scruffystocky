@@ -1,4 +1,4 @@
-import AVFoundation
+@preconcurrency import AVFoundation
 import CoreVideo
 import UIKit
 
@@ -92,7 +92,8 @@ enum TrailerExporter {
       output: output,
       width: width,
       height: height,
-      frameRate: rate
+      frameRate: rate,
+      watermark: watermark
     )
     return output
   }
@@ -109,7 +110,8 @@ enum TrailerExporter {
     output: URL,
     width: Int,
     height: Int,
-    frameRate: Int32
+    frameRate: Int32,
+    watermark: UIImage?
   ) async throws {
     if FileManager.default.fileExists(atPath: output.path) {
       try FileManager.default.removeItem(at: output)
@@ -118,8 +120,11 @@ enum TrailerExporter {
     guard let videoTrack = asset.tracks(withMediaType: .video).first else {
       throw CorteError.export("La composición no tiene video.")
     }
+    let pixelFormat: OSType = watermark == nil
+      ? kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange
+      : kCVPixelFormatType_32BGRA
     let videoOutput = AVAssetReaderVideoCompositionOutput(videoTracks: [videoTrack], videoSettings: [
-      kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange,
+      kCVPixelBufferPixelFormatTypeKey as String: pixelFormat,
     ])
     videoOutput.videoComposition = videoComposition
     videoOutput.alwaysCopiesSampleData = false
@@ -193,10 +198,13 @@ enum TrailerExporter {
     writer.startSession(atSourceTime: .zero)
 
     try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
-      let group = DispatchGroup()
-      let queue = DispatchQueue(label: "app.corte.export", qos: .userInitiated)
+      Task.detached(priority: .utility) {
+        let group = DispatchGroup()
+        let queue = DispatchQueue(label: "app.corte.export", qos: .utility)
       let gate = NSLock()
       var resumed = false
+      nonisolated(unsafe) let reader = reader
+      nonisolated(unsafe) let writer = writer
 
       func resume(_ result: Result<Void, Error>) {
         gate.lock()
@@ -206,12 +214,20 @@ enum TrailerExporter {
         continuation.resume(with: result)
       }
 
-      func pump(_ output: AVAssetReaderOutput, into input: AVAssetWriterInput) {
+      func pump(_ output: AVAssetReaderOutput, into input: AVAssetWriterInput, stamp: Bool) {
         group.enter()
+        nonisolated(unsafe) let output = output
+        nonisolated(unsafe) let input = input
         input.requestMediaDataWhenReady(on: queue) {
           while input.isReadyForMoreMediaData {
             if let sample = output.copyNextSampleBuffer() {
-              if !input.append(sample) {
+              let frame: CMSampleBuffer
+              if stamp, let watermark {
+                frame = WatermarkStamp.apply(sample, image: watermark)
+              } else {
+                frame = sample
+              }
+              if !input.append(frame) {
                 reader.cancelReading()
                 input.markAsFinished()
                 resume(.failure(writer.error ?? CorteError.export("Falló un cuadro de la pasada final.")))
@@ -230,9 +246,9 @@ enum TrailerExporter {
         }
       }
 
-      pump(videoOutput, into: videoInput)
+      pump(videoOutput, into: videoInput, stamp: watermark != nil)
       if let audioOutput, let audioInput {
-        pump(audioOutput, into: audioInput)
+        pump(audioOutput, into: audioInput, stamp: false)
       }
 
       group.notify(queue: queue) {
@@ -247,6 +263,7 @@ enum TrailerExporter {
             resume(.failure(writer.error ?? CorteError.export("La exportación no terminó.")))
           }
         }
+      }
       }
     }
   }

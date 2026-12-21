@@ -31,7 +31,7 @@ struct AssemblyView: View {
         }
       }
 
-      Text("La apertura es un 03 o un 04, después el 01, y el resto en orden de tipo. Si falta un clip se presta el menos usado.")
+      Text("Primero entran los fragmentos que todavía no se usaron. Una estrella reemplaza, en los trailers 01 a 06, a otro fragmento del mismo número.")
         .font(.subheadline)
         .foregroundStyle(Theme.muted)
         .fixedSize(horizontal: false, vertical: true)
@@ -46,7 +46,7 @@ struct AssemblyView: View {
             Text("Trailer \(trailer.index) · base \(trailer.baseLetter) · \(trailer.clips.count) clips")
               .font(.headline)
             ForEach(Array(trailer.clips.enumerated()), id: \.offset) { offset, clip in
-              Text("\(offset + 1). \(clip.id)  \(Timecode.format(clip.start))  \(clip.role.rawValue)")
+              Text("\(offset + 1). \(clip.id)  \(Timecode.format(clip.start))  \(clip.role.rawValue)\(clip.star ? "  ESTRELLA" : "")")
                 .font(.system(.footnote, design: .monospaced))
                 .foregroundStyle(clip.role == .propio ? Theme.ink : Theme.accent)
             }
@@ -55,6 +55,14 @@ struct AssemblyView: View {
           .frame(maxWidth: .infinity, alignment: .leading)
           .background(Theme.surface)
           .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+        }
+        GhostButton(title: "Exportar manifiesto") {
+          do {
+            let url = try model.writeManifest()
+            FilePickBridge.shared.share(items: [url])
+          } catch {
+            model.banner = error.localizedDescription
+          }
         }
         AccentButton(
           title: model.exporting ? model.exportStatus : "Renderizar con marca",

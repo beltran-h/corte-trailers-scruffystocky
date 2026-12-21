@@ -56,6 +56,20 @@ enum SessionStore {
     return try JSONDecoder().decode(SessionDocument.self, from: data)
   }
 
+  static func clearLatest() throws {
+    let url = try directory().appendingPathComponent("latest.json")
+    if FileManager.default.fileExists(atPath: url.path) {
+      try FileManager.default.removeItem(at: url)
+    }
+  }
+
+  static func deleteSession(_ id: String) throws {
+    let folder = try directory().appendingPathComponent(id, isDirectory: true)
+    if FileManager.default.fileExists(atPath: folder.path) {
+      try FileManager.default.removeItem(at: folder)
+    }
+  }
+
   static func exportFolder(_ id: String) throws -> URL {
     let folder = try sessionFolder(id).appendingPathComponent("export", isDirectory: true)
     try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)

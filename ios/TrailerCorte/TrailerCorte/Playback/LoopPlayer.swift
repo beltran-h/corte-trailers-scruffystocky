@@ -49,6 +49,14 @@ final class LoopPlayer {
     player.pause()
   }
 
+  func stop() {
+    looping = false
+    onLoopEnd = nil
+    loadedURL = nil
+    player.pause()
+    player.replaceCurrentItem(with: nil)
+  }
+
   private func installObserver() {
     if let periodic {
       player.removeTimeObserver(periodic)

@@ -93,19 +93,32 @@ final class EngineTests: XCTestCase {
     XCTAssertNil(result.uses["B-01"])
   }
 
-  func testBorrowsLeastUsed01WithoutDroppingOwnClips() throws {
+  func testShortLetterDoesNotBorrowOnceItAlreadyHasSix() throws {
     let clips = grid(["A", "B", "C", "D"]) { letter, slot in
       !((letter == "A" || letter == "B") && slot == 1)
     }
     let result = try TrailerAssembler.assemble(candidates: clips, finalCount: 2)
     let first = try XCTUnwrap(result.trailers.first)
-    XCTAssertEqual(first.clips.count, 7)
+    XCTAssertEqual(first.clips.count, 6)
+    XCTAssertFalse(first.clips.contains { $0.slot == 1 })
     XCTAssertEqual(first.clips[0].id, "A-03")
-    XCTAssertEqual(first.clips[1].id, "C-01")
-    XCTAssertEqual(first.clips[1].role, .prestado)
-    XCTAssertEqual(result.trailers[1].clips[1].id, "D-01")
-    XCTAssertEqual(result.uses["C-01"], 1)
-    XCTAssertEqual(result.uses["D-01"], 1)
+    XCTAssertEqual(result.uses["C-01"], nil)
+    XCTAssertEqual(result.uses["D-01"], nil)
+  }
+
+  func testUnusedClipBeatsRepeatingA01() throws {
+    let clips = grid(["A", "B", "C"]) { letter, slot in
+      if letter == "B" { return slot == 2 || slot == 3 || slot == 5 }
+      if letter == "C" { return slot == 2 || slot == 4 || slot == 7 }
+      return true
+    }
+    let result = try TrailerAssembler.assemble(candidates: clips, finalCount: 2)
+    let second = try XCTUnwrap(result.trailers.last)
+    XCTAssertEqual(second.clips.count, 6)
+    XCTAssertFalse(second.clips.contains { $0.id == "A-01" })
+    XCTAssertEqual(result.uses["A-01"], 1)
+    XCTAssertEqual(result.uses["C-07"], 1)
+    XCTAssertTrue(result.uses.values.allSatisfy { $0 == 1 })
   }
 
   func testOpenerPrefersOwn04OverBorrowed03() throws {
@@ -130,15 +143,16 @@ final class EngineTests: XCTestCase {
     XCTAssertTrue(trailer.clips.allSatisfy { $0.role == .prestado && $0.letter == "B" })
   }
 
-  func testMissingHookFails() {
+  func testMissingHookStillBuilds() throws {
     let clips = grid(["A"]) { _, slot in slot != 3 && slot != 4 }
-    XCTAssertThrowsError(try TrailerAssembler.assemble(candidates: clips, finalCount: 1)) { error in
-      XCTAssertEqual(error as? CorteError, .noHook)
-    }
+    let result = try TrailerAssembler.assemble(candidates: clips, finalCount: 1)
+    let trailer = try XCTUnwrap(result.trailers.first)
+    XCTAssertEqual(trailer.clips.map(\.slot), [1, 2, 5, 6, 7])
+    XCTAssertTrue(result.notes.contains { $0.contains("quedó en 5") })
   }
 
   func testReportMarksRoles() throws {
-    let clips = grid(["A", "B"]) { letter, slot in !(letter == "A" && slot == 1) }
+    let clips = grid(["A", "B"]) { letter, slot in letter == "A" ? (slot == 3 || slot == 5) : true }
     let result = try TrailerAssembler.assemble(candidates: clips, finalCount: 1)
     let text = CompositionReport.render(result, meta: ReportMeta(
       videoName: "maestro.mp4",
@@ -151,6 +165,32 @@ final class EngineTests: XCTestCase {
     XCTAssertTrue(text.contains("PRESTADO"))
     XCTAssertTrue(text.contains("PROPIO"))
     XCTAssertTrue(text.contains("USOS"))
+  }
+
+  func testStarReplacesSameSlotInsideTheFirstSix() throws {
+    var clips = grid(["A", "B", "C"]) { _, _ in true }
+    guard let index = clips.firstIndex(where: { $0.id == "C-07" }) else {
+      return XCTFail("falta C-07")
+    }
+    clips[index].star = true
+    let result = try TrailerAssembler.assemble(candidates: clips, finalCount: 2)
+    let hosts = result.trailers.enumerated().filter { _, trailer in
+      trailer.clips.contains { $0.id == "C-07" }
+    }
+    XCTAssertEqual(hosts.count, 1)
+    XCTAssertEqual(hosts[0].offset, 0)
+    XCTAssertEqual(hosts[0].element.clips.first { $0.id == "C-07" }?.star, true)
+    XCTAssertEqual(result.uses["A-07"], nil)
+    XCTAssertEqual(result.uses["C-07"], 1)
+    XCTAssertEqual(result.uses["B-07"], 1)
+    XCTAssertTrue(result.notes.contains { $0.contains("reemplazó") })
+  }
+
+  func testOldSessionDecodesWithoutStar() throws {
+    let json = #"{"letter":"A","slot":7,"start":12.5,"duration":5.5,"keep":true}"#
+    let clip = try JSONDecoder().decode(ClipCandidate.self, from: Data(json.utf8))
+    XCTAssertFalse(clip.star)
+    XCTAssertEqual(clip.keep, true)
   }
 
   private func grid(_ letters: [String], _ keeps: (String, Int) -> Bool) -> [ClipCandidate] {

@@ -41,8 +41,42 @@ struct ClipCandidate: Codable, Equatable, Identifiable, Sendable {
   var start: Double
   var duration: Double
   var keep: Bool?
+  var star: Bool
 
   var id: String { Self.makeID(letter: letter, slot: slot) }
+
+  init(letter: String, slot: Int, start: Double, duration: Double, keep: Bool?, star: Bool = false) {
+    self.letter = letter
+    self.slot = slot
+    self.start = start
+    self.duration = duration
+    self.keep = keep
+    self.star = star
+  }
+
+  init(from decoder: Decoder) throws {
+    let container = try decoder.container(keyedBy: CodingKeys.self)
+    letter = try container.decode(String.self, forKey: .letter)
+    slot = try container.decode(Int.self, forKey: .slot)
+    start = try container.decode(Double.self, forKey: .start)
+    duration = try container.decode(Double.self, forKey: .duration)
+    keep = try container.decodeIfPresent(Bool.self, forKey: .keep)
+    star = try container.decodeIfPresent(Bool.self, forKey: .star) ?? false
+  }
+
+  func encode(to encoder: Encoder) throws {
+    var container = encoder.container(keyedBy: CodingKeys.self)
+    try container.encode(letter, forKey: .letter)
+    try container.encode(slot, forKey: .slot)
+    try container.encode(start, forKey: .start)
+    try container.encode(duration, forKey: .duration)
+    try container.encodeIfPresent(keep, forKey: .keep)
+    try container.encode(star, forKey: .star)
+  }
+
+  private enum CodingKeys: String, CodingKey {
+    case letter, slot, start, duration, keep, star
+  }
 
   static func makeID(letter: String, slot: Int) -> String {
     String(format: "%@-%02d", letter, slot)
@@ -61,6 +95,7 @@ struct PlacedClip: Codable, Equatable, Sendable {
   var start: Double
   var duration: Double
   var role: ClipRole
+  var star: Bool = false
 }
 
 struct TrailerPlan: Codable, Equatable, Sendable {
@@ -103,7 +138,7 @@ struct Inventory: Equatable, Sendable {
   var bySlot: [Int: Int]
 }
 
-enum CorteError: Error, Equatable, LocalizedError {
+nonisolated enum CorteError: Error, Equatable, LocalizedError {
   case setup([SetupIssue])
   case noType01
   case noHook

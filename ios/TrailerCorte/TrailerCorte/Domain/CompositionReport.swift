@@ -19,7 +19,7 @@ enum CompositionReport {
       lines.append("orden: \(sequence)")
       for (offset, clip) in trailer.clips.enumerated() {
         lines.append(
-          "\(offset + 1) \(String(format: "%02d", clip.slot)) \(clip.id) \(String(format: "%.4f", clip.start)) \(Timecode.format(clip.start)) \(clip.role.rawValue)"
+          "\(offset + 1) \(String(format: "%02d", clip.slot)) \(clip.id) \(String(format: "%.4f", clip.start)) \(Timecode.format(clip.start)) \(clip.role.rawValue)\(clip.star ? " ESTRELLA" : "")"
         )
       }
       lines.append("")

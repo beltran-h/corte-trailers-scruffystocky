@@ -1,11 +1,10 @@
 import Foundation
 
 /// Arma los trailers finales sobre los clips con keep == true.
-/// No corta video: devuelve el orden y si cada puesto es propio o prestado.
 ///
-/// Piso de 6, no techo. Si la letra tiene sus 7 aprobados, se quedan los 7.
-/// Si no, se rellena hasta 6 (01 + cinco de 02…07). Nunca se descarta un clip
-/// propio para bajar de un total que ya superó 6 al prestar el 01 o el hook.
+/// Primero se gastan los fragmentos que todavía no se usaron. Recién cuando no
+/// queda ninguno libre se repite el menos usado. El 03/04 de apertura y el 01
+/// se respetan solo si eso no obliga a repetir.
 enum TrailerAssembler {
   static func assemble(candidates: [ClipCandidate], finalCount: Int) throws -> AssemblyResult {
     let letters = Array(Set(candidates.map(\.letter))).sorted {
@@ -15,8 +14,9 @@ enum TrailerAssembler {
       throw CorteError.badCount
     }
     let approved = candidates.filter { $0.keep == true }
-    if !approved.contains(where: { $0.slot == 1 }) { throw CorteError.noType01 }
-    if !approved.contains(where: { $0.slot == 3 || $0.slot == 4 }) { throw CorteError.noHook }
+    if approved.isEmpty {
+      throw CorteError.export("No hay fragmentos aprobados.")
+    }
 
     var uses: [String: Int] = [:]
     for clip in approved { uses[clip.id] = 0 }
@@ -25,98 +25,188 @@ enum TrailerAssembler {
 
     for index in 0..<finalCount {
       let baseLetter = letters[index]
-      var selected: [Int: PlacedClip] = [:]
-      var blocked = Set<String>()
-
-      func take(_ clip: ClipCandidate, role: ClipRole) {
-        let placed = PlacedClip(
-          id: clip.id,
-          letter: clip.letter,
-          slot: clip.slot,
-          start: clip.start,
-          duration: clip.duration,
-          role: role
-        )
-        selected[clip.slot] = placed
-        blocked.insert(placed.id)
-        uses[placed.id, default: 0] += 1
-      }
+      var picks: [(ClipCandidate, ClipRole)] = []
+      var repeated = false
 
       for clip in approved where clip.letter == baseLetter {
-        take(clip, role: .propio)
+        picks.append((clip, .propio))
+        uses[clip.id, default: 0] += 1
       }
 
-      if selected[1] == nil {
-        guard let borrowed = pickLeastUsed(approved.filter { $0.slot == 1 }, uses: uses, blocked: blocked) else {
-          throw CorteError.noType01
-        }
-        take(borrowed, role: .prestado)
-      }
-
-      if selected[3] == nil && selected[4] == nil {
-        guard let borrowed = pickLeastUsed(approved.filter { $0.slot == 3 || $0.slot == 4 }, uses: uses, blocked: blocked) else {
-          throw CorteError.noHook
-        }
-        take(borrowed, role: .prestado)
-      }
-
-      let ownCount = approved.filter { $0.letter == baseLetter }.count
+      let ownCount = picks.count
       let target = ownCount == CorteLimits.slotCount ? CorteLimits.slotCount : 6
-      while selected.count < target {
-        let missing = [2, 3, 4, 5, 6, 7].filter { selected[$0] == nil }
-        if missing.isEmpty { break }
-        var best: ClipCandidate?
-        var bestUses = Int.max
-        var bestID = ""
-        for slot in missing {
-          guard let pick = pickLeastUsed(approved.filter { $0.slot == slot }, uses: uses, blocked: blocked) else { continue }
-          let count = uses[pick.id] ?? 0
-          if count < bestUses || (count == bestUses && (best == nil || pick.id < bestID)) {
-            best = pick
-            bestUses = count
-            bestID = pick.id
-          }
-        }
-        guard let best else {
-          notes.append("Trailer \(index + 1) (\(baseLetter)) quedó en \(selected.count) clips: no había más tipos libres.")
+      while picks.count < target {
+        guard let next = pickNext(approved: approved, picks: picks, uses: uses) else {
+          notes.append("Trailer \(index + 1) (\(baseLetter)) quedó en \(picks.count) clips: no había más fragmentos.")
           break
         }
-        take(best, role: .prestado)
+        if (uses[next.id] ?? 0) > 0 { repeated = true }
+        let role: ClipRole = next.letter == baseLetter ? .propio : .prestado
+        picks.append((next, role))
+        uses[next.id, default: 0] += 1
+      }
+      if repeated {
+        notes.append("Trailer \(index + 1) (\(baseLetter)) repitió algún fragmento: ya no quedaban sin usar.")
       }
 
-      let ownHooks = [3, 4].filter { selected[$0]?.role == .propio }
-      guard let opener = ownHooks.first ?? [3, 4].first(where: { selected[$0] != nil }), selected[1] != nil else {
-        throw CorteError.invariant
-      }
-      let rest = [2, 3, 4, 5, 6, 7].filter { $0 != opener && selected[$0] != nil }
-      let order = [opener, 1] + rest
       trailers.append(TrailerPlan(
         index: index + 1,
         baseLetter: baseLetter,
-        clips: order.compactMap { selected[$0] }
+        clips: ordered(picks, base: baseLetter)
       ))
     }
 
+    let stars = approved.filter(\.star)
+    if !stars.isEmpty {
+      trailers = placeStars(trailers, stars: stars, notes: &notes)
+    }
+
     var used: [String: Int] = [:]
-    for key in uses.keys.sorted() {
-      if let count = uses[key], count > 0 { used[key] = count }
+    for trailer in trailers {
+      for clip in trailer.clips {
+        used[clip.id, default: 0] += 1
+      }
     }
     return AssemblyResult(trailers: trailers, uses: used, notes: notes)
   }
 
-  private static func pickLeastUsed(_ pool: [ClipCandidate], uses: [String: Int], blocked: Set<String>) -> ClipCandidate? {
-    var best: ClipCandidate?
-    var bestUses = Int.max
-    var bestID = ""
-    for clip in pool {
-      if blocked.contains(clip.id) { continue }
-      let count = uses[clip.id] ?? 0
-      if count < bestUses || (count == bestUses && (best == nil || clip.id < bestID)) {
-        best = clip
-        bestUses = count
-        bestID = clip.id
+  /// Entre los que no están en este trailer, elige el de menor uso global.
+  /// Si hay empate, prioriza un tipo que el trailer todavía no tiene,
+  /// y entre esos el 03, el 04 y el 01. Nunca salta a un uso mayor
+  /// mientras exista uno menor.
+  private static func pickNext(
+    approved: [ClipCandidate],
+    picks: [(ClipCandidate, ClipRole)],
+    uses: [String: Int]
+  ) -> ClipCandidate? {
+    let taken = Set(picks.map(\.0.id))
+    let slots = Set(picks.map(\.0.slot))
+    let free = approved.filter { !taken.contains($0.id) }
+    guard let least = free.map({ uses[$0.id] ?? 0 }).min() else { return nil }
+    return free.filter { (uses[$0.id] ?? 0) == least }.min { lhs, rhs in
+      rank(lhs, slots: slots) < rank(rhs, slots: slots)
+    }
+  }
+
+  private static func rank(_ clip: ClipCandidate, slots: Set<Int>) -> (Int, Int, String) {
+    let already = slots.contains(clip.slot) ? 1 : 0
+    let shape: Int
+    if already == 1 {
+      shape = 10 + clip.slot
+    } else {
+      switch clip.slot {
+      case 3: shape = 0
+      case 4: shape = 1
+      case 1: shape = 2
+      default: shape = 3 + clip.slot
       }
     }
-    return best
+    return (already, shape, clip.id)
+  }
+
+  private static func ordered(_ picks: [(ClipCandidate, ClipRole)], base: String) -> [PlacedClip] {
+    let placed = picks.map { item in
+      PlacedClip(
+        id: item.0.id,
+        letter: item.0.letter,
+        slot: item.0.slot,
+        start: item.0.start,
+        duration: item.0.duration,
+        role: item.1,
+        star: item.0.star
+      )
+    }
+    return ordered(placed, base: base)
+  }
+
+  private static func ordered(_ clips: [PlacedClip], base: String) -> [PlacedClip] {
+    let own03 = clips.first { $0.letter == base && $0.slot == 3 }
+    let own04 = clips.first { $0.letter == base && $0.slot == 4 }
+    let opener = own03 ?? own04 ?? clips.first { $0.slot == 3 } ?? clips.first { $0.slot == 4 }
+    var rest = clips
+    if let opener {
+      rest.removeAll { $0.id == opener.id }
+    }
+    let ones = rest.filter { $0.slot == 1 }.sorted { $0.id < $1.id }
+    rest.removeAll { $0.slot == 1 }
+    rest.sort { lhs, rhs in
+      if lhs.slot != rhs.slot { return lhs.slot < rhs.slot }
+      return lhs.id < rhs.id
+    }
+    var sequence: [PlacedClip] = []
+    if let opener { sequence.append(opener) }
+    sequence.append(contentsOf: ones)
+    sequence.append(contentsOf: rest)
+    return sequence
+  }
+
+  /// Mete cada estrella en los trailers 1…6. Si ese número ya está ocupado,
+  /// reemplaza al fragmento que no es estrella.
+  private static func placeStars(
+    _ trailers: [TrailerPlan],
+    stars: [ClipCandidate],
+    notes: inout [String]
+  ) -> [TrailerPlan] {
+    var trailers = trailers
+    let limit = min(6, trailers.count)
+    guard limit > 0 else { return trailers }
+    let sorted = stars.sorted { lhs, rhs in
+      if lhs.slot != rhs.slot { return lhs.slot < rhs.slot }
+      return lhs.id < rhs.id
+    }
+    for star in sorted {
+      for index in trailers.indices {
+        for clipIndex in trailers[index].clips.indices where trailers[index].clips[clipIndex].id == star.id {
+          trailers[index].clips[clipIndex].star = true
+        }
+      }
+      if trailers.prefix(limit).contains(where: { $0.clips.contains { $0.id == star.id } }) {
+        continue
+      }
+      if limit < trailers.count {
+        for index in limit..<trailers.count {
+          trailers[index].clips.removeAll { $0.id == star.id }
+        }
+      }
+      guard let target = bestStarIndex(trailers, limit: limit, star: star) else {
+        notes.append("La estrella \(star.id) no cupo en los trailers 01 a \(String(format: "%02d", limit)): cada uno ya tiene una estrella \(String(format: "%02d", star.slot)).")
+        continue
+      }
+      let placed = PlacedClip(
+        id: star.id,
+        letter: star.letter,
+        slot: star.slot,
+        start: star.start,
+        duration: star.duration,
+        role: star.letter == trailers[target].baseLetter ? .propio : .prestado,
+        star: true
+      )
+      if let idx = trailers[target].clips.firstIndex(where: { $0.slot == star.slot && !$0.star }) {
+        let replaced = trailers[target].clips[idx].id
+        trailers[target].clips[idx] = placed
+        notes.append("Estrella \(star.id) reemplazó a \(replaced) en el trailer \(target + 1).")
+      } else if !trailers[target].clips.contains(where: { $0.slot == star.slot }) {
+        trailers[target].clips.append(placed)
+        notes.append("Estrella \(star.id) entró en el trailer \(target + 1).")
+      }
+      trailers[target].clips = ordered(trailers[target].clips, base: trailers[target].baseLetter)
+    }
+    return trailers
+  }
+
+  private static func bestStarIndex(_ trailers: [TrailerPlan], limit: Int, star: ClipCandidate) -> Int? {
+    let indexes = Array(0..<limit).filter { index in
+      !trailers[index].clips.contains { $0.id == star.id }
+    }
+    func score(_ index: Int) -> (Int, Int, Int, Int) {
+      let trailer = trailers[index]
+      let same = trailer.clips.filter { $0.slot == star.slot }
+      let fit = same.contains { !$0.star } ? 0 : (same.isEmpty ? 1 : 2)
+      let own = trailer.baseLetter == star.letter ? 0 : 1
+      let starCount = trailer.clips.filter(\.star).count
+      return (fit, own, starCount, index)
+    }
+    guard let index = indexes.min(by: { score($0) < score($1) }), score(index).0 < 2 else { return nil }
+    return index
   }
 }

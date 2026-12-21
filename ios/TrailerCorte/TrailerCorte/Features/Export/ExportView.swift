@@ -1,9 +1,8 @@
 import SwiftUI
-import UIKit
 
 struct ExportView: View {
   @Environment(AppModel.self) private var model
-  @State private var share = false
+  @State private var confirmClose = false
 
   var body: some View {
     VStack(alignment: .leading, spacing: 16) {
@@ -16,21 +15,20 @@ struct ExportView: View {
           .font(.system(.subheadline, design: .monospaced))
           .lineLimit(1)
       }
-      AccentButton(title: "Compartir", enabled: !model.exportURLs.isEmpty) { share = true }
+      AccentButton(title: "Compartir", enabled: !model.exportURLs.isEmpty) {
+        FilePickBridge.shared.share(items: model.exportURLs)
+      }
       GhostButton(title: "Volver al armado") { model.step = .assembly }
+      GhostButton(title: "Cerrar proyecto") { confirmClose = true }
+      Text("Cerrar borra el video, la marca, las zonas, el swipe y las cantidades. Compartí los mp4 antes.")
+        .font(.footnote)
+        .foregroundStyle(Theme.muted)
     }
-    .sheet(isPresented: $share) {
-      ActivitySheet(items: model.exportURLs)
+    .alert("¿Cerrar este proyecto?", isPresented: $confirmClose) {
+      Button("Cerrar y borrar", role: .destructive) { model.resetProject() }
+      Button("Cancelar", role: .cancel) {}
+    } message: {
+      Text("Se olvida el video, la marca de agua, los rangos, los sets y los trailers. Lo que no hayas compartido deja de estar en la app.")
     }
   }
-}
-
-struct ActivitySheet: UIViewControllerRepresentable {
-  var items: [URL]
-
-  func makeUIViewController(context: Context) -> UIActivityViewController {
-    UIActivityViewController(activityItems: items, applicationActivities: nil)
-  }
-
-  func updateUIViewController(_ controller: UIActivityViewController, context: Context) {}
 }
