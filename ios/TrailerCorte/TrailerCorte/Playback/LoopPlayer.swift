@@ -61,6 +61,12 @@ final class LoopPlayer {
   func stop() {
     looping = false
     onLoopEnd = nil
+    releasePlaybackBuffers()
+  }
+
+  /// Libera los buffers de decodificación del `AVPlayer` (útil antes de exportar).
+  /// Al volver a reproducir, `load(url:)` recarga el maestro automáticamente.
+  func releasePlaybackBuffers() {
     loadedURL = nil
     isSeekInProgress = false
     chaseTime = .invalid

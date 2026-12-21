@@ -23,8 +23,8 @@ struct PreparedMaster: @unchecked Sendable {
 }
 
 /// Una sola pasada por trailer: recorta los rangos del maestro, los concatena
-/// y estampa el PNG usando GPU (Metal) en iPhone físico y `pixelBufferPool`
-/// con `autoreleasepool` por cuadro. No existe render previo de candidatos.
+/// y estampa el PNG reutilizando un único `WatermarkRenderer` (Metal en iPhone
+/// físico) y `pixelBufferPool` con `autoreleasepool` por cuadro.
 enum TrailerExporter {
   static func prepare(master: URL) async throws -> PreparedMaster {
     let asset = AVURLAsset(url: master, options: [AVURLAssetPreferPreciseDurationAndTimingKey: true])
@@ -64,8 +64,7 @@ enum TrailerExporter {
     let totalSeconds = plans.reduce(0.0) { partial, plan in
       partial + plan.clips.reduce(0.0) { $0 + max(0, $1.duration) }
     }
-    let videoBps = BitrateLadder.videoBitsPerSecond(forHeight: height)
-    let totalBps = Double(videoBps + 192_000)
+    let totalBps = Double(BitrateLadder.videoBitsPerSecond(forHeight: height) + 192_000)
     // Factor 2.5 cubre reescritura +faststart y margen de seguridad.
     let estimatedBytes = Int64(totalSeconds * totalBps / 8.0 * 2.5) + 200_000_000
     let values = try? directory.resourceValues(forKeys: [.volumeAvailableCapacityForImportantUsageKey])
@@ -86,6 +85,9 @@ enum TrailerExporter {
   ) async throws -> ExportProduct {
     let prepared = try await prepare(master: master)
     try checkDiskSpace(directory: directory, plans: plans, height: prepared.height)
+    let renderer = watermark.flatMap {
+      WatermarkRenderer(watermark: $0, renderSize: prepared.renderSize)
+    }
 
     let reportURL = directory.appendingPathComponent("composicion.txt")
     try CompositionReport.render(result, meta: meta).write(to: reportURL, atomically: true, encoding: .utf8)
@@ -97,7 +99,7 @@ enum TrailerExporter {
       let url = try await exportTrailer(
         prepared: prepared,
         plan: plan,
-        watermark: watermark,
+        renderer: renderer,
         directory: directory
       )
       videos.append(url)
@@ -113,10 +115,13 @@ enum TrailerExporter {
     directory: URL
   ) async throws -> URL {
     let prepared = try await prepare(master: master)
+    let renderer = watermark.flatMap {
+      WatermarkRenderer(watermark: $0, renderSize: prepared.renderSize)
+    }
     return try await exportTrailer(
       prepared: prepared,
       plan: plan,
-      watermark: watermark,
+      renderer: renderer,
       directory: directory
     )
   }
@@ -124,7 +129,7 @@ enum TrailerExporter {
   static func exportTrailer(
     prepared: PreparedMaster,
     plan: TrailerPlan,
-    watermark: UIImage?,
+    renderer: WatermarkRenderer?,
     directory: URL
   ) async throws -> URL {
     let composition = AVMutableComposition()
@@ -162,7 +167,7 @@ enum TrailerExporter {
       transform: prepared.transform,
       frameDuration: CMTime(value: 1, timescale: prepared.frameRate),
       toneMapHDR: prepared.isHDR,
-      watermark: watermark
+      watermark: nil
     )
     let output = directory.appendingPathComponent(
       String(format: "trailer-%02d-%@.mp4", plan.index, plan.baseLetter)
@@ -174,7 +179,7 @@ enum TrailerExporter {
       width: prepared.width,
       height: prepared.height,
       frameRate: prepared.frameRate,
-      watermark: watermark
+      renderer: renderer
     )
     return output
   }
@@ -185,36 +190,20 @@ enum TrailerExporter {
     return max(2, number)
   }
 
-  private static func write(
+  private static func makeReader(
     asset: AVComposition,
     videoComposition: AVVideoComposition,
-    output: URL,
-    width: Int,
-    height: Int,
-    frameRate: Int32,
-    watermark: UIImage?
-  ) async throws {
-    if FileManager.default.fileExists(atPath: output.path) {
-      try FileManager.default.removeItem(at: output)
-    }
-
+    renderer: WatermarkRenderer?
+  ) async throws -> (AVAssetReader, AVAssetReaderVideoCompositionOutput, AVAssetReaderAudioMixOutput?) {
     let reader = try AVAssetReader(asset: asset)
     guard let videoTrack = try await asset.loadTracks(withMediaType: .video).first else {
       throw CorteError.export("La composición no tiene video.")
     }
 
-    let renderer = watermark.flatMap {
-      WatermarkRenderer(watermark: $0, renderSize: CGSize(width: width, height: height))
-    }
-
-    // NV12 nativo por hardware (~62% menos RAM que BGRA) cuando no hay marca o
-    // cuando la marca se compone en GPU con Metal.
-    let readerPixelFormat: OSType
-    if let renderer, !renderer.useGPU {
-      readerPixelFormat = kCVPixelFormatType_32BGRA
-    } else {
-      readerPixelFormat = kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange
-    }
+    // NV12 nativo por hardware (~62% menos RAM que BGRA) salvo en fallback CPU.
+    let readerPixelFormat: OSType = (renderer != nil && renderer?.useGPU == false)
+      ? kCVPixelFormatType_32BGRA
+      : kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange
 
     let videoOutput = AVAssetReaderVideoCompositionOutput(
       videoTracks: [videoTrack],
@@ -245,15 +234,26 @@ enum TrailerExporter {
       }
     }
 
+    return (reader, videoOutput, audioOutput)
+  }
+
+  private static func makeWriter(
+    output: URL,
+    width: Int,
+    height: Int,
+    frameRate: Int32,
+    hasAudio: Bool,
+    renderer: WatermarkRenderer?
+  ) throws -> (AVAssetWriter, AVAssetWriterInput, AVAssetWriterInputPixelBufferAdaptor?, AVAssetWriterInput?) {
     let writer = try AVAssetWriter(outputURL: output, fileType: .mp4)
     writer.shouldOptimizeForNetworkUse = true
-    let bitrate = BitrateLadder.videoBitsPerSecond(forHeight: height)
+
     let videoInput = AVAssetWriterInput(mediaType: .video, outputSettings: [
       AVVideoCodecKey: AVVideoCodecType.h264,
       AVVideoWidthKey: width,
       AVVideoHeightKey: height,
       AVVideoCompressionPropertiesKey: [
-        AVVideoAverageBitRateKey: bitrate,
+        AVVideoAverageBitRateKey: BitrateLadder.videoBitsPerSecond(forHeight: height),
         AVVideoProfileLevelKey: AVVideoProfileLevelH264HighAutoLevel,
         AVVideoAllowFrameReorderingKey: true,
         AVVideoMaxKeyFrameIntervalKey: frameRate * 2,
@@ -272,26 +272,29 @@ enum TrailerExporter {
     }
     writer.add(videoInput)
 
-    let pixelBufferAdaptor: AVAssetWriterInputPixelBufferAdaptor?
-    if renderer != nil {
-      pixelBufferAdaptor = AVAssetWriterInputPixelBufferAdaptor(
+    let adaptor: AVAssetWriterInputPixelBufferAdaptor?
+    if let renderer {
+      var attributes: [String: Any] = [
+        kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA,
+        kCVPixelBufferWidthKey as String: width,
+        kCVPixelBufferHeightKey as String: height,
+        kCVPixelBufferIOSurfacePropertiesKey as String: [:] as [String: Any],
+        kCVPixelBufferMetalCompatibilityKey as String: true,
+      ]
+      if !renderer.useGPU {
+        attributes[kCVPixelBufferCGImageCompatibilityKey as String] = true
+        attributes[kCVPixelBufferCGBitmapContextCompatibilityKey as String] = true
+      }
+      adaptor = AVAssetWriterInputPixelBufferAdaptor(
         assetWriterInput: videoInput,
-        sourcePixelBufferAttributes: [
-          kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA,
-          kCVPixelBufferWidthKey as String: width,
-          kCVPixelBufferHeightKey as String: height,
-          kCVPixelBufferIOSurfacePropertiesKey as String: [:] as [String: Any],
-          kCVPixelBufferMetalCompatibilityKey as String: true,
-          kCVPixelBufferCGImageCompatibilityKey as String: true,
-          kCVPixelBufferCGBitmapContextCompatibilityKey as String: true,
-        ]
+        sourcePixelBufferAttributes: attributes
       )
     } else {
-      pixelBufferAdaptor = nil
+      adaptor = nil
     }
 
     var audioInput: AVAssetWriterInput?
-    if audioOutput != nil {
+    if hasAudio {
       let input = AVAssetWriterInput(mediaType: .audio, outputSettings: [
         AVFormatIDKey: kAudioFormatMPEG4AAC,
         AVSampleRateKey: 48_000,
@@ -304,6 +307,117 @@ enum TrailerExporter {
         audioInput = input
       }
     }
+
+    return (writer, videoInput, adaptor, audioInput)
+  }
+
+  private static func appendVideoSample(
+    _ sample: CMSampleBuffer,
+    videoInput: AVAssetWriterInput,
+    writer: AVAssetWriter,
+    renderer: WatermarkRenderer?,
+    adaptor: AVAssetWriterInputPixelBufferAdaptor?
+  ) -> Result<Void, Error> {
+    guard let renderer, let adaptor else {
+      return videoInput.append(sample)
+        ? .success(())
+        : .failure(writer.error ?? CorteError.export("Falló un cuadro de la pasada final."))
+    }
+
+    guard let source = CMSampleBufferGetImageBuffer(sample) else {
+      return .failure(CorteError.export("El cuadro de video no contiene buffer de imagen."))
+    }
+    guard let pool = adaptor.pixelBufferPool else {
+      return .failure(CorteError.export("No se pudo obtener el pool de buffers de video."))
+    }
+    var destBuffer: CVPixelBuffer?
+    let status = CVPixelBufferPoolCreatePixelBuffer(kCFAllocatorDefault, pool, &destBuffer)
+    guard status == kCVReturnSuccess, let dest = destBuffer else {
+      return .failure(CorteError.export("No se pudo reservar memoria de video (código \(status))."))
+    }
+    guard renderer.render(source: source, into: dest) else {
+      return .failure(CorteError.export("Falló el estampado de la marca de agua."))
+    }
+    let pts = CMSampleBufferGetPresentationTimeStamp(sample)
+    return adaptor.append(dest, withPresentationTime: pts)
+      ? .success(())
+      : .failure(writer.error ?? CorteError.export("Falló un cuadro de la pasada final."))
+  }
+
+  private static func pumpTrack(
+    _ output: AVAssetReaderOutput,
+    into input: AVAssetWriterInput,
+    on queue: DispatchQueue,
+    group: DispatchGroup,
+    state: ExportStateBox,
+    reader: AVAssetReader,
+    readFailureMessage: String,
+    append: @escaping (CMSampleBuffer) -> Result<Void, Error>
+  ) {
+    group.enter()
+    var trackFinished = false
+    func finishTrack() {
+      guard !trackFinished else { return }
+      trackFinished = true
+      input.markAsFinished()
+      group.leave()
+    }
+
+    input.requestMediaDataWhenReady(on: queue) {
+      while input.isReadyForMoreMediaData {
+        if state.isCancelled {
+          finishTrack()
+          return
+        }
+        var shouldReturn = false
+        autoreleasepool {
+          guard let sample = output.copyNextSampleBuffer() else {
+            if reader.status == .failed {
+              state.fail(reader.error ?? CorteError.export(readFailureMessage))
+            }
+            finishTrack()
+            shouldReturn = true
+            return
+          }
+          if case .failure(let error) = append(sample) {
+            state.fail(error)
+            finishTrack()
+            shouldReturn = true
+          }
+        }
+        if shouldReturn { return }
+      }
+    }
+  }
+
+  private static func write(
+    asset: AVComposition,
+    videoComposition: AVVideoComposition,
+    output: URL,
+    width: Int,
+    height: Int,
+    frameRate: Int32,
+    renderer: WatermarkRenderer?
+  ) async throws {
+    defer { renderer?.clearCaches() }
+
+    if FileManager.default.fileExists(atPath: output.path) {
+      try FileManager.default.removeItem(at: output)
+    }
+
+    let (reader, videoOutput, audioOutput) = try await makeReader(
+      asset: asset,
+      videoComposition: videoComposition,
+      renderer: renderer
+    )
+    let (writer, videoInput, adaptor, audioInput) = try makeWriter(
+      output: output,
+      width: width,
+      height: height,
+      frameRate: frameRate,
+      hasAudio: audioOutput != nil,
+      renderer: renderer
+    )
 
     try Task.checkCancellation()
     guard reader.startReading() else {
@@ -325,118 +439,38 @@ enum TrailerExporter {
         let group = DispatchGroup()
         let queue = DispatchQueue(label: "app.corte.export", qos: .utility)
 
-        func pumpVideo() {
-          group.enter()
-          var trackFinished = false
-          func finishTrack() {
-            guard !trackFinished else { return }
-            trackFinished = true
-            videoInput.markAsFinished()
-            group.leave()
-          }
-
-          videoInput.requestMediaDataWhenReady(on: queue) {
-            while videoInput.isReadyForMoreMediaData {
-              if stateBox.isCancelled {
-                finishTrack()
-                return
-              }
-              var shouldReturn = false
-              autoreleasepool {
-                guard let sample = videoOutput.copyNextSampleBuffer() else {
-                  if reader.status == .failed {
-                    stateBox.fail(reader.error ?? CorteError.export("La lectura del maestro falló."))
-                  }
-                  finishTrack()
-                  shouldReturn = true
-                  return
-                }
-
-                let appended: Bool
-                if let renderer, let adaptor = pixelBufferAdaptor {
-                  guard let source = CMSampleBufferGetImageBuffer(sample) else {
-                    stateBox.fail(CorteError.export("El cuadro de video no contiene buffer de imagen."))
-                    finishTrack()
-                    shouldReturn = true
-                    return
-                  }
-                  guard let pool = adaptor.pixelBufferPool else {
-                    stateBox.fail(CorteError.export("No se pudo obtener el pool de buffers de video."))
-                    finishTrack()
-                    shouldReturn = true
-                    return
-                  }
-                  var destBuffer: CVPixelBuffer?
-                  let poolStatus = CVPixelBufferPoolCreatePixelBuffer(kCFAllocatorDefault, pool, &destBuffer)
-                  guard poolStatus == kCVReturnSuccess, let dest = destBuffer else {
-                    stateBox.fail(CorteError.export("No se pudo reservar memoria de video (código \(poolStatus))."))
-                    finishTrack()
-                    shouldReturn = true
-                    return
-                  }
-                  guard renderer.render(source: source, into: dest) else {
-                    stateBox.fail(CorteError.export("Falló el estampado de la marca de agua."))
-                    finishTrack()
-                    shouldReturn = true
-                    return
-                  }
-                  let pts = CMSampleBufferGetPresentationTimeStamp(sample)
-                  appended = adaptor.append(dest, withPresentationTime: pts)
-                } else {
-                  appended = videoInput.append(sample)
-                }
-
-                if !appended {
-                  stateBox.fail(writer.error ?? CorteError.export("Falló un cuadro de la pasada final."))
-                  finishTrack()
-                  shouldReturn = true
-                }
-              }
-              if shouldReturn { return }
-            }
-          }
+        pumpTrack(
+          videoOutput,
+          into: videoInput,
+          on: queue,
+          group: group,
+          state: stateBox,
+          reader: reader,
+          readFailureMessage: "La lectura del maestro falló."
+        ) { sample in
+          appendVideoSample(
+            sample,
+            videoInput: videoInput,
+            writer: writer,
+            renderer: renderer,
+            adaptor: adaptor
+          )
         }
 
-        func pumpAudio(_ output: AVAssetReaderAudioMixOutput, into input: AVAssetWriterInput) {
-          group.enter()
-          var trackFinished = false
-          func finishTrack() {
-            guard !trackFinished else { return }
-            trackFinished = true
-            input.markAsFinished()
-            group.leave()
-          }
-
-          input.requestMediaDataWhenReady(on: queue) {
-            while input.isReadyForMoreMediaData {
-              if stateBox.isCancelled {
-                finishTrack()
-                return
-              }
-              var shouldReturn = false
-              autoreleasepool {
-                guard let sample = output.copyNextSampleBuffer() else {
-                  if reader.status == .failed {
-                    stateBox.fail(reader.error ?? CorteError.export("La lectura del audio falló."))
-                  }
-                  finishTrack()
-                  shouldReturn = true
-                  return
-                }
-                if !input.append(sample) {
-                  stateBox.fail(writer.error ?? CorteError.export("Falló el audio en la pasada final."))
-                  finishTrack()
-                  shouldReturn = true
-                }
-              }
-              if shouldReturn { return }
-            }
-          }
-        }
-
-        pumpVideo()
         if let audioOutput, let audioInput {
-          pumpAudio(audioOutput, into: audioInput)
+          pumpTrack(
+            audioOutput,
+            into: audioInput,
+            on: queue,
+            group: group,
+            state: stateBox,
+            reader: reader,
+            readFailureMessage: "La lectura del audio falló."
+          ) { sample in
+            audioInput.append(sample)
+              ? .success(())
+              : .failure(writer.error ?? CorteError.export("Falló el audio en la pasada final."))
+          }
         }
 
         group.notify(queue: queue) {
@@ -529,15 +563,9 @@ private final class ExportStateBox: @unchecked Sendable {
     }
     lock.unlock()
 
-    if shouldCancelReader {
-      reader.cancelReading()
-    }
-    if shouldCancelWriter {
-      writer.cancelWriting()
-    }
-    if shouldRemove {
-      try? FileManager.default.removeItem(at: outputURL)
-    }
+    if shouldCancelReader { reader.cancelReading() }
+    if shouldCancelWriter { writer.cancelWriting() }
+    if shouldRemove { try? FileManager.default.removeItem(at: outputURL) }
     cont?.resume(throwing: error)
   }
 

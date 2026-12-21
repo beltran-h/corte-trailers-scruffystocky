@@ -44,33 +44,33 @@ enum SessionStore {
     try sessionFolder(id).appendingPathComponent("corte-memoria.json")
   }
 
+  static func exportFolder(_ id: String) throws -> URL {
+    let folder = try sessionFolder(id).appendingPathComponent("export", isDirectory: true)
+    try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+    return folder
+  }
+
   static func save(_ document: SessionDocument) throws {
     let encoder = JSONEncoder()
     encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
     let data = try encoder.encode(document)
     try data.write(to: try documentURL(document.id), options: .atomic)
-    try data.write(to: try directory().appendingPathComponent("latest.json"), options: .atomic)
+    try data.write(to: try latestURL(), options: .atomic)
   }
 
   static func loadLatest() throws -> SessionDocument? {
-    let url = try directory().appendingPathComponent("latest.json")
+    let url = try latestURL()
     guard FileManager.default.fileExists(atPath: url.path) else { return nil }
     let data = try Data(contentsOf: url)
     return try JSONDecoder().decode(SessionDocument.self, from: data)
   }
 
   static func clearLatest() throws {
-    let url = try directory().appendingPathComponent("latest.json")
-    if FileManager.default.fileExists(atPath: url.path) {
-      try FileManager.default.removeItem(at: url)
-    }
+    try removeIfExists(try latestURL())
   }
 
   static func deleteSession(_ id: String) throws {
-    let folder = try directory().appendingPathComponent(id, isDirectory: true)
-    if FileManager.default.fileExists(atPath: folder.path) {
-      try FileManager.default.removeItem(at: folder)
-    }
+    try removeIfExists(try directory().appendingPathComponent(id, isDirectory: true))
   }
 
   static func pruneOtherSessions(keeping activeID: String?) {
@@ -95,16 +95,17 @@ enum SessionStore {
   static func removeIfTemporary(_ url: URL?) {
     guard let url else { return }
     let tempPrefix = FileManager.default.temporaryDirectory.standardizedFileURL.path + "/"
-    let targetPath = url.standardizedFileURL.path
-    guard targetPath.hasPrefix(tempPrefix) else { return }
-    if FileManager.default.fileExists(atPath: targetPath) {
-      try? FileManager.default.removeItem(at: url)
-    }
+    guard url.standardizedFileURL.path.hasPrefix(tempPrefix) else { return }
+    try? removeIfExists(url)
   }
 
-  static func exportFolder(_ id: String) throws -> URL {
-    let folder = try sessionFolder(id).appendingPathComponent("export", isDirectory: true)
-    try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
-    return folder
+  private static func latestURL() throws -> URL {
+    try directory().appendingPathComponent("latest.json")
+  }
+
+  private static func removeIfExists(_ url: URL) throws {
+    if FileManager.default.fileExists(atPath: url.path) {
+      try FileManager.default.removeItem(at: url)
+    }
   }
 }

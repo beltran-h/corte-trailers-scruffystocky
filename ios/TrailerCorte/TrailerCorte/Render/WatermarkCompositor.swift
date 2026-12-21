@@ -34,18 +34,18 @@ enum WatermarkCompositor {
   }
 }
 
-/// Renderizador reutilizable por trailer.
-/// - En iPhone físico usa GPU (Metal + `CIContext`) con `cacheIntermediates: false`
-///   y lee NV12 directo sin copiar buffers en CPU.
-/// - En Simulator (o si Metal no está disponible) cae a un fallback optimizado de
-///   Core Graphics usando el PNG ya escalado y con opacidad horneada una sola vez.
+/// Renderizador reutilizable para toda la tanda de trailers.
+/// - En iPhone físico usa GPU (Metal + `CIContext`) con `cacheIntermediates: false`,
+///   lee NV12 directo sin copiar buffers en CPU y no retiene el bitmap `CGImage`.
+/// - En Simulator (o si Metal no está disponible) usa Core Graphics con el PNG
+///   ya escalado y con opacidad horneada una sola vez.
 final class WatermarkRenderer: @unchecked Sendable {
   let useGPU: Bool
 
   private let ciContext: CIContext?
   private let colorSpace: CGColorSpace
-  private let bakedCGImage: CGImage
-  private let watermarkCI: CIImage
+  private let bakedCGImage: CGImage?
+  private let watermarkCI: CIImage?
   private let bounds: CGRect
   private let logoRect: CGRect
 
@@ -74,21 +74,20 @@ final class WatermarkRenderer: @unchecked Sendable {
         alpha: WatermarkSpec.opacity
       )
     }
-    guard let bakedCGImage = rendered.cgImage else { return nil }
+    guard let baked = rendered.cgImage else { return nil }
 
     let originX = renderSize.width * WatermarkSpec.marginLeft
     let originY = renderSize.height * WatermarkSpec.marginBottom
     let colorSpace = CGColorSpace(name: CGColorSpace.itur_709) ?? CGColorSpaceCreateDeviceRGB()
 
-    self.bakedCGImage = bakedCGImage
     self.colorSpace = colorSpace
     self.bounds = CGRect(origin: .zero, size: renderSize)
     self.logoRect = CGRect(x: originX, y: originY, width: logoWidth, height: logoHeight)
-    self.watermarkCI = CIImage(cgImage: bakedCGImage)
-      .transformed(by: CGAffineTransform(translationX: originX, y: originY))
 
     #if targetEnvironment(simulator)
     self.ciContext = nil
+    self.watermarkCI = nil
+    self.bakedCGImage = baked
     self.useGPU = false
     #else
     if let device = MTLCreateSystemDefaultDevice() {
@@ -97,25 +96,35 @@ final class WatermarkRenderer: @unchecked Sendable {
         .outputColorSpace: colorSpace,
         .cacheIntermediates: false,
       ])
+      self.watermarkCI = CIImage(cgImage: baked)
+        .transformed(by: CGAffineTransform(translationX: originX, y: originY))
+      self.bakedCGImage = nil
       self.useGPU = true
     } else {
       self.ciContext = nil
+      self.watermarkCI = nil
+      self.bakedCGImage = baked
       self.useGPU = false
     }
     #endif
   }
 
+  /// Libera cachés temporales de GPU/Metal entre trailers.
+  func clearCaches() {
+    ciContext?.clearCaches()
+  }
+
   /// Compone `source` + marca de agua dentro de `dest` (buffer reciclado del pool).
   func render(source: CVPixelBuffer, into dest: CVPixelBuffer) -> Bool {
-    if let ciContext {
+    if let ciContext, let watermarkCI {
       let base = CIImage(cvPixelBuffer: source)
       let composited = watermarkCI.composited(over: base).cropped(to: bounds)
       ciContext.render(composited, to: dest, bounds: bounds, colorSpace: colorSpace)
       return true
     }
 
-    // Fallback CPU (Simulator o ausencia de Metal): ambos buffers son BGRA no planares.
-    guard CVPixelBufferGetPlaneCount(source) == 0,
+    guard let bakedCGImage,
+          CVPixelBufferGetPlaneCount(source) == 0,
           CVPixelBufferGetPlaneCount(dest) == 0 else {
       return false
     }

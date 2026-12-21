@@ -54,21 +54,23 @@ final class AppModel {
     apply(document)
     if let name = document.watermarkFile,
        let folder = try? SessionStore.sessionFolder(document.id) {
-      watermark = UIImage(contentsOfFile: folder.appendingPathComponent(name).path)
+      let url = folder.appendingPathComponent(name)
+      let maxDimension = Self.maxWatermarkDimension
+      let loaded = await Task.detached(priority: .utility) {
+        Self.decodeImage(at: url, maxDimension: maxDimension)
+      }.value
+      if sessionID == document.id {
+        watermark = loaded
+      }
     }
     guard let data = document.videoBookmark else {
-      pendingRestore = document
-      step = .source
-      banner = "Volvé a elegir \(document.videoName) para retomar. El swipe quedó guardado."
+      requireReimport(for: document)
       return
     }
     var stale = false
     guard let url = try? URL(resolvingBookmarkData: data, options: [], relativeTo: nil, bookmarkDataIsStale: &stale),
           url.startAccessingSecurityScopedResource() else {
-      pendingRestore = document
-      step = .source
-      videoURL = nil
-      banner = "Volvé a elegir \(document.videoName) para retomar. El swipe quedó guardado."
+      requireReimport(for: document)
       return
     }
     scoped = true
@@ -82,9 +84,7 @@ final class AppModel {
       if scoped && accessGranted {
         url.stopAccessingSecurityScopedResource()
       } else if !scoped {
-        self.ioQueue.async {
-          SessionStore.removeIfTemporary(url)
-        }
+        self.removeFilesInBackground([url], temporaryOnly: true)
       }
     }
 
@@ -143,37 +143,9 @@ final class AppModel {
       let accessing = url.startAccessingSecurityScopedResource()
       defer { if accessing { url.stopAccessingSecurityScopedResource() } }
 
-      let sourceOptions: [CFString: Any] = [kCGImageSourceShouldCache: false]
-      guard let source = CGImageSourceCreateWithURL(url as CFURL, sourceOptions as CFDictionary) else {
+      guard let image = Self.decodeImage(at: url, maxDimension: maxDimension) else {
         return .failure(CorteError.export("El PNG no se pudo leer."))
       }
-
-      var maxSide: CGFloat = 0
-      if let props = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any],
-         let w = (props[kCGImagePropertyPixelWidth] as? NSNumber)?.doubleValue,
-         let h = (props[kCGImagePropertyPixelHeight] as? NSNumber)?.doubleValue {
-        maxSide = CGFloat(max(w, h))
-      }
-
-      let cgImage: CGImage?
-      if maxSide > maxDimension {
-        let thumbOptions: [CFString: Any] = [
-          kCGImageSourceCreateThumbnailFromImageAlways: true,
-          kCGImageSourceCreateThumbnailWithTransform: true,
-          kCGImageSourceShouldCacheImmediately: true,
-          kCGImageSourceThumbnailMaxPixelSize: Int(maxDimension),
-        ]
-        cgImage = CGImageSourceCreateThumbnailAtIndex(source, 0, thumbOptions as CFDictionary)
-      } else {
-        cgImage = CGImageSourceCreateImageAtIndex(source, 0, [
-          kCGImageSourceShouldCacheImmediately: true,
-        ] as CFDictionary)
-      }
-
-      guard let decoded = cgImage else {
-        return .failure(CorteError.export("El PNG no se pudo leer."))
-      }
-      let image = UIImage(cgImage: decoded)
       do {
         let folder = try SessionStore.sessionFolder(targetSessionID)
         if let data = image.pngData() {
@@ -349,33 +321,21 @@ final class AppModel {
 
   func exportAll() async {
     guard let videoURL, let plans else { return }
-    player.pause()
+    player.releasePlaybackBuffers()
     exporting = true
     exportStatus = "Preparando"
     UIApplication.shared.isIdleTimerDisabled = true
 
-    final class BackgroundTaskBox: @unchecked Sendable {
-      var id: UIBackgroundTaskIdentifier = .invalid
-    }
-    let bgBox = BackgroundTaskBox()
-    bgBox.id = UIApplication.shared.beginBackgroundTask(withName: "TrailerExport") {
+    let bgGuard = BackgroundTaskGuard(name: "TrailerExport") { [weak self] in
       Task { @MainActor in
-        self.cancelExport()
-        if bgBox.id != .invalid {
-          UIApplication.shared.endBackgroundTask(bgBox.id)
-          bgBox.id = .invalid
-        }
+        self?.cancelExport()
       }
     }
-
     defer {
       exporting = false
       exportTask = nil
       UIApplication.shared.isIdleTimerDisabled = false
-      if bgBox.id != .invalid {
-        UIApplication.shared.endBackgroundTask(bgBox.id)
-        bgBox.id = .invalid
-      }
+      bgGuard.end()
     }
 
     var urls: [URL] = []
@@ -383,30 +343,26 @@ final class AppModel {
       let folder = try SessionStore.exportFolder(sessionID)
       let prepared = try await TrailerExporter.prepare(master: videoURL)
       try TrailerExporter.checkDiskSpace(directory: folder, plans: plans.trailers, height: prepared.height)
+      let renderer = watermark.flatMap {
+        WatermarkRenderer(watermark: $0, renderSize: prepared.renderSize)
+      }
 
       let report = folder.appendingPathComponent("composicion.txt")
       try CompositionReport.render(plans, meta: reportMeta()).write(to: report, atomically: true, encoding: .utf8)
 
+      let total = plans.trailers.count
       for plan in plans.trailers {
         try Task.checkCancellation()
-        switch ProcessInfo.processInfo.thermalState {
-        case .critical:
-          throw CorteError.export("El iPhone levantó mucha temperatura. Esperá unos minutos antes de seguir exportando.")
-        case .serious:
-          exportStatus = "Enfriando antes del trailer \(plan.index)..."
-          try await Task.sleep(for: .seconds(3))
-        default:
-          break
-        }
+        try await waitForThermalHeadroom(beforeTrailer: plan.index, total: total)
         #if targetEnvironment(simulator)
-        exportStatus = "Exportando \(plan.index) de \(plans.trailers.count). En el simulador tarda."
+        exportStatus = "Exportando \(plan.index) de \(total). En el simulador tarda."
         #else
-        exportStatus = "Exportando \(plan.index) de \(plans.trailers.count)"
+        exportStatus = "Exportando \(plan.index) de \(total)"
         #endif
         let url = try await TrailerExporter.exportTrailer(
           prepared: prepared,
           plan: plan,
-          watermark: watermark,
+          renderer: renderer,
           directory: folder
         )
         urls.append(url)
@@ -417,21 +373,11 @@ final class AppModel {
       step = .export
       persist()
     } catch is CancellationError {
-      let toRemove = urls
-      ioQueue.async {
-        for url in toRemove {
-          try? FileManager.default.removeItem(at: url)
-        }
-      }
+      removeFilesInBackground(urls)
       exportStatus = ""
       banner = "Exportación cancelada."
     } catch {
-      let toRemove = urls
-      ioQueue.async {
-        for url in toRemove {
-          try? FileManager.default.removeItem(at: url)
-        }
-      }
+      removeFilesInBackground(urls)
       exportStatus = ""
       banner = error.localizedDescription
     }
@@ -443,6 +389,81 @@ final class AppModel {
     player.playLoop(start: clip.start, duration: clip.duration)
   }
 
+  /// Espacia los trailers cuando el sistema avisa temperatura elevada, sin abortar
+  /// la exportación ni perder los trailers ya terminados.
+  private func waitForThermalHeadroom(beforeTrailer index: Int, total: Int) async throws {
+    let state = ProcessInfo.processInfo.thermalState
+    switch state {
+    case .nominal:
+      return
+    case .fair:
+      try await Task.sleep(for: .seconds(1))
+    case .serious:
+      exportStatus = "Enfriando un momento (\(index) de \(total))..."
+      try await Task.sleep(for: .seconds(3))
+    case .critical:
+      while ProcessInfo.processInfo.thermalState == .critical {
+        try Task.checkCancellation()
+        exportStatus = "Pausado para enfriar el iPhone (\(index) de \(total))..."
+        try await Task.sleep(for: .seconds(3))
+      }
+    @unknown default:
+      return
+    }
+  }
+
+  private nonisolated static func decodeImage(at url: URL, maxDimension: CGFloat) -> UIImage? {
+    let sourceOptions: [CFString: Any] = [kCGImageSourceShouldCache: false]
+    guard let source = CGImageSourceCreateWithURL(url as CFURL, sourceOptions as CFDictionary) else {
+      return nil
+    }
+
+    var maxSide: CGFloat = 0
+    if let props = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any],
+       let w = (props[kCGImagePropertyPixelWidth] as? NSNumber)?.doubleValue,
+       let h = (props[kCGImagePropertyPixelHeight] as? NSNumber)?.doubleValue {
+      maxSide = CGFloat(max(w, h))
+    }
+
+    let cgImage: CGImage?
+    if maxSide > maxDimension {
+      let thumbOptions: [CFString: Any] = [
+        kCGImageSourceCreateThumbnailFromImageAlways: true,
+        kCGImageSourceCreateThumbnailWithTransform: true,
+        kCGImageSourceShouldCacheImmediately: true,
+        kCGImageSourceThumbnailMaxPixelSize: Int(maxDimension),
+      ]
+      cgImage = CGImageSourceCreateThumbnailAtIndex(source, 0, thumbOptions as CFDictionary)
+    } else {
+      cgImage = CGImageSourceCreateImageAtIndex(source, 0, [
+        kCGImageSourceShouldCacheImmediately: true,
+      ] as CFDictionary)
+    }
+
+    guard let decoded = cgImage else { return nil }
+    return UIImage(cgImage: decoded)
+  }
+
+  private func requireReimport(for document: SessionDocument) {
+    pendingRestore = document
+    step = .source
+    videoURL = nil
+    banner = "Volvé a elegir \(document.videoName) para retomar. El swipe quedó guardado."
+  }
+
+  private func removeFilesInBackground(_ urls: [URL], temporaryOnly: Bool = false) {
+    guard !urls.isEmpty else { return }
+    ioQueue.async {
+      for url in urls {
+        if temporaryOnly {
+          SessionStore.removeIfTemporary(url)
+        } else {
+          try? FileManager.default.removeItem(at: url)
+        }
+      }
+    }
+  }
+
   private func currentInput() -> SetupInput {
     SetupInput(setCount: setCount, clipDuration: clipDuration, seg1: seg1, seg2: seg2, duration: duration)
   }
@@ -452,9 +473,7 @@ final class AppModel {
       if scoped {
         oldURL.stopAccessingSecurityScopedResource()
       } else {
-        ioQueue.async {
-          SessionStore.removeIfTemporary(oldURL)
-        }
+        removeFilesInBackground([oldURL], temporaryOnly: true)
       }
     }
     scoped = false
@@ -500,5 +519,25 @@ final class AppModel {
     ioQueue.async {
       try? SessionStore.save(document)
     }
+  }
+}
+
+@MainActor
+private final class BackgroundTaskGuard {
+  private var id: UIBackgroundTaskIdentifier = .invalid
+
+  init(name: String, onExpire: @escaping @Sendable () -> Void) {
+    id = UIApplication.shared.beginBackgroundTask(withName: name) { [weak self] in
+      onExpire()
+      Task { @MainActor in
+        self?.end()
+      }
+    }
+  }
+
+  func end() {
+    guard id != .invalid else { return }
+    UIApplication.shared.endBackgroundTask(id)
+    id = .invalid
   }
 }
